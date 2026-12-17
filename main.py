@@ -1,53 +1,194 @@
 """Exact minimum vertex cover size for batches of small graphs.
 
-Method: answer = N - alpha, where alpha is the maximum independent set
-size.  Alpha is found per connected component (after stripping vertices
-of degree <= 1, which always belong to some maximum independent set) by
-a Tomita-style maximum-clique branch and bound on the complement graph:
-greedy colouring of the complement partitions the remaining vertices
-into cliques of the original graph, so the colour number of a vertex
-bounds any independent set through it.  Sparse components are first
-checked for bipartiteness (then Koenig's theorem gives the answer from
-a maximum matching), and sparse irregular components are relabelled in
-ascending degree order, which makes the greedy colouring much tighter.
+Answer = N - alpha, where alpha is the maximum independent set size.
+After stripping degree <= 1 vertices (each belongs to some maximum
+independent set) the remaining graph is split into components, and
+alpha is found per component by whichever exact method fits it best:
+
+- sparse components are checked for bipartiteness; if bipartite,
+  Koenig's theorem gives alpha = k - (maximum matching);
+- cubic components use branch-and-reduce with degree-2 folding;
+- everything else uses Tomita BBMC (maximum clique branch and bound
+  on the complement graph, greedy colouring as the bound), with the
+  component first relabelled in reverse max-degree peeling order
+  (sparse irregular components keep ascending-degree order) so the
+  colouring bound is much tighter.  The colour-sort only records
+  vertices whose colour can still branch.
+
 All graph state is held in Python integer bitmasks.
 """
 
 import os
 import sys
 
+RELABEL_MIN = 24
+BR_CUBIC = True
+BITS = tuple(1 << i for i in range(256))
 
-def component_alpha(adj, comp, cm, verts, n):
-    """Maximum independent set size of one connected component.
 
-    adj: adjacency masks of the whole graph (original labels).
-    comp: complement adjacency masks (original labels).
-    cm: bitmask of the component's vertices; verts: those vertices.
-    """
+def alpha_br(adj, cm, verts, degs, n):
+    """MIS size via branch-and-reduce with degree-2 folding."""
+    # greedy LB ascending degree
+    order = [verts[i] for i in sorted(range(len(verts)), key=degs.__getitem__)]
+    taken = 0
+    best = 0
+    for v in order:
+        if not adj[v] & taken:
+            taken |= 1 << v
+            best += 1
+    deg0 = [0] * n
+    for v, d in zip(verts, degs):
+        deg0[v] = d
+
+    def rec(mask, cur, adj, deg):
+        nonlocal best
+        while mask:
+            if cur + mask.bit_count() <= best:
+                return
+            m = mask
+            bv = -1
+            bd = -1
+            low = -1
+            lowd = 99
+            while m:
+                b = m & -m
+                v = b.bit_length() - 1
+                m ^= b
+                d = deg[v]
+                if d < lowd:
+                    lowd = d
+                    low = v
+                if d > bd:
+                    bd = d
+                    bv = v
+            if lowd <= 1:
+                rem = (adj[low] & mask) | (1 << low)
+                cur += 1
+                mask &= ~rem
+                r = rem
+                while r:
+                    b = r & -r
+                    x = b.bit_length() - 1
+                    r ^= b
+                    nb = adj[x] & mask
+                    while nb:
+                        bb = nb & -nb
+                        w = bb.bit_length() - 1
+                        nb ^= bb
+                        deg[w] -= 1
+                continue
+            if lowd == 2:
+                v = low
+                nb = adj[v] & mask
+                b1 = nb & -nb
+                a = b1.bit_length() - 1
+                bb = (nb ^ b1).bit_length() - 1
+                if adj[a] >> bb & 1:
+                    rem = nb | (1 << v)
+                    cur += 1
+                    mask &= ~rem
+                    r = rem
+                    while r:
+                        b = r & -r
+                        x = b.bit_length() - 1
+                        r ^= b
+                        nn = adj[x] & mask
+                        while nn:
+                            bbb = nn & -nn
+                            w = bbb.bit_length() - 1
+                            nn ^= bbb
+                            deg[w] -= 1
+                    continue
+                adj = adj[:]
+                newnb = ((adj[a] | adj[bb]) & mask) & ~(nb | (1 << v))
+                nn = newnb
+                while nn:
+                    b = nn & -nn
+                    w = b.bit_length() - 1
+                    nn ^= b
+                    old = adj[w]
+                    deg[w] -= ((old >> a) & 1) + ((old >> bb) & 1) - 1
+                    adj[w] = (old & ~nb) | (1 << v)
+                adj[v] = newnb
+                deg[v] = newnb.bit_count()
+                mask &= ~nb
+                cur += 1
+                continue
+            break
+        if not mask:
+            if cur > best:
+                best = cur
+            return
+        v = bv
+        bit = 1 << v
+        rem = (adj[v] & mask) | bit
+        mask2 = mask & ~rem
+        deg2 = deg[:]
+        r = rem
+        while r:
+            b = r & -r
+            x = b.bit_length() - 1
+            r ^= b
+            nn = adj[x] & mask2
+            while nn:
+                bb = nn & -nn
+                w = bb.bit_length() - 1
+                nn ^= bb
+                deg2[w] -= 1
+        rec(mask2, cur + 1, adj, deg2)
+        mask3 = mask & ~bit
+        deg3 = deg[:]
+        nn = adj[v] & mask3
+        while nn:
+            bb = nn & -nn
+            w = bb.bit_length() - 1
+            nn ^= bb
+            deg3[w] -= 1
+        rec(mask3, cur, adj, deg3)
+
+    rec(cm, 0, list(adj), deg0)
+    return best
+
+
+def component_alpha(adj, comp, cm, verts, n, deg_hint=None):
     k = len(verts)
-    degs = [(adj[v] & cm).bit_count() for v in verts]
+    if deg_hint is not None:
+        degs = [deg_hint[v] for v in verts]
+    else:
+        degs = [(adj[v] & cm).bit_count() for v in verts]
     edges = sum(degs) // 2
 
-    # Sparse component: if it is bipartite, alpha = k - (max matching).
     if edges <= 3 * k:
-        color = [-1] * n
-        color[verts[0]] = 0
-        stack = [verts[0]]
+        # Bitmask BFS bipartition: part[side] masks, frontier expansion
+        # touches each vertex once.
+        part = [1 << verts[0], 0]
+        seen_mask = part[0]
+        frontier = part[0]
+        side = 0
         bipartite = True
-        while stack and bipartite:
-            v = stack.pop()
-            nb = adj[v] & cm
-            while nb:
-                b = nb & -nb
-                u = b.bit_length() - 1
-                nb ^= b
-                if color[u] < 0:
-                    color[u] = color[v] ^ 1
-                    stack.append(u)
-                elif color[u] == color[v]:
-                    bipartite = False
-                    break
+        while frontier:
+            nb_all = 0
+            f = frontier
+            while f:
+                b = f & -f
+                v = b.bit_length() - 1
+                f ^= b
+                nb_all |= adj[v]
+            if nb_all & part[side]:
+                bipartite = False
+                break
+            nb = nb_all & cm & ~seen_mask
+            part[side ^ 1] |= nb
+            seen_mask |= nb
+            frontier = nb
+            side ^= 1
         if bipartite:
+            color = [0] * n
+            m = part[1]
+            while m:
+                b = m & -m
+                color[b.bit_length() - 1] = 1
+                m ^= b
             match_r = {}
             seen = [0] * n
             stamp = [0]
@@ -74,65 +215,131 @@ def component_alpha(adj, comp, cm, verts, n):
                         matching += 1
             return k - matching
 
-    # Sparse irregular component: relabel by ascending degree so the
-    # colouring (which scans bits from low to high) sees the
-    # highest complement-degree vertices first.
+    if BR_CUBIC and k >= 20 and max(degs) <= 3:
+        return alpha_br(adj, cm, verts, degs, n)
+
     cadj = adj
     cp = comp
     cand = cm
-    order = [verts[i] for i in sorted(range(k), key=degs.__getitem__)]
-    if k >= 25 and 2 * edges <= 17 * k and max(degs) - min(degs) >= 4:
-        pos = {v: i for i, v in enumerate(order)}
+    best = 0
+    if k >= RELABEL_MIN and edges <= 5 * k:
+        pos = [0] * n
         nadj = [0] * k
-        for i, v in enumerate(order):
-            mm = adj[v] & cm
-            nm = 0
-            while mm:
-                b = mm & -mm
-                u = b.bit_length() - 1
-                mm ^= b
-                nm |= 1 << pos[u]
-            nadj[i] = nm
+        if 2 * edges <= 17 * k and max(degs) - min(degs) >= 4:
+            # Sparse irregular: ascending-degree order (as original);
+            # peel overhead does not pay here.
+            order = [verts[i] for i in sorted(range(k), key=degs.__getitem__)]
+            for i, v in enumerate(order):
+                pos[v] = i
+            for u in verts:
+                m = adj[u] & cm & ~((1 << (u + 1)) - 1)
+                iu = pos[u]
+                while m:
+                    b = m & -m
+                    v = b.bit_length() - 1
+                    m ^= b
+                    iv = pos[v]
+                    nadj[iu] |= 1 << iv
+                    nadj[iv] |= 1 << iu
+        else:
+            # Reverse max-degree peeling order: repeatedly remove a
+            # maximum-degree (within remaining) vertex, then label in
+            # reverse removal order.  The neighbour loop touches each
+            # edge exactly once and records it for the relabelling.
+            deg = [-1] * n
+            for v, d in zip(verts, degs):
+                deg[v] = d
+            peel = []
+            eu = []
+            ev = []
+            mask = cm
+            for _ in range(k):
+                v = deg.index(max(deg))
+                peel.append(v)
+                deg[v] = -1
+                mask &= ~(1 << v)
+                nb = adj[v] & mask
+                while nb:
+                    b = nb & -nb
+                    u = b.bit_length() - 1
+                    nb ^= b
+                    deg[u] -= 1
+                    eu.append(v)
+                    ev.append(u)
+            for i, v in enumerate(reversed(peel)):
+                pos[v] = i
+            for u, v in zip(eu, ev):
+                iu = pos[u]
+                iv = pos[v]
+                nadj[iu] |= 1 << iv
+                nadj[iv] |= 1 << iu
         fullk = (1 << k) - 1
-        cp = [fullk & ~nadj[i] & ~(1 << i) for i in range(k)]
+        cp = tuple(fullk & ~nadj[i] & ~(1 << i) for i in range(k))
         cadj = nadj
         cand = fullk
-        order = list(range(k))
+        # Greedy LB in label (peel-reversed) order and in ascending
+        # degree order; keep the better.
+        taken = 0
+        for v in range(k):
+            if not cadj[v] & taken:
+                taken |= 1 << v
+                best += 1
+        ndegs = [0] * k
+        for v, d in zip(verts, degs):
+            ndegs[pos[v]] = d
+        taken = 0
+        c = 0
+        for v in sorted(range(k), key=ndegs.__getitem__):
+            if not cadj[v] & taken:
+                taken |= 1 << v
+                c += 1
+        if c > best:
+            best = c
+    else:
+        if cp is None:
+            full = (1 << n) - 1
+            cp = [full & ~adj[i] & ~(1 << i) for i in range(n)]
+        taken = 0
+        for v in [verts[i] for i in sorted(range(k), key=degs.__getitem__)]:
+            if not cadj[v] & taken:
+                taken |= 1 << v
+                best += 1
 
-    # Lower bound: greedy independent set in ascending degree order.
-    taken = 0
-    best = 0
-    for v in order:
-        if not cadj[v] & taken:
-            taken |= 1 << v
-            best += 1
+    bits = BITS
 
     def expand(cand, depth):
-        # Colour-sort cand in the complement graph; a vertex coloured
-        # c can extend the current clique (independent set) by at
-        # most c, which prunes the branch when depth + c <= best.
         nonlocal best
+        t = best - depth
         ov = []
-        oc = []
+        starts = []
         ova = ov.append
-        oca = oc.append
         color = 0
         p = cand
         while p:
             color += 1
             avail = p
             cls = 0
-            while avail:
-                lsb = avail & -avail
-                v = lsb.bit_length() - 1
-                ova(v)
-                oca(color)
-                cls |= lsb
-                avail &= ~(cp[v] | lsb)
+            if color > t:
+                starts.append(len(ov))
+                while avail:
+                    lsb = avail & -avail
+                    v = lsb.bit_length() - 1
+                    ova(v)
+                    cls |= lsb
+                    avail &= ~(cp[v] | lsb)
+            else:
+                while avail:
+                    lsb = avail & -avail
+                    v = lsb.bit_length() - 1
+                    cls |= lsb
+                    avail &= ~(cp[v] | lsb)
             p &= ~cls
         i = len(ov) - 1
+        ci = len(starts) - 1
         while i >= 0:
-            if depth + oc[i] <= best:
+            while i < starts[ci]:
+                ci -= 1
+            if depth + t + 1 + ci <= best:
                 return
             v = ov[i]
             new = cand & cp[v]
@@ -140,7 +347,7 @@ def component_alpha(adj, comp, cm, verts, n):
                 expand(new, depth + 1)
             elif depth + 1 > best:
                 best = depth + 1
-            cand &= ~(1 << v)
+            cand &= ~bits[v]
             i -= 1
 
     expand(cand, 0)
@@ -148,12 +355,7 @@ def component_alpha(adj, comp, cm, verts, n):
 
 
 def cover_size(n, adj):
-    """Minimum vertex cover size of one graph given by adjacency masks."""
     full = (1 << n) - 1
-
-    # Strip degree <= 1 vertices: each belongs to some maximum
-    # independent set, together with excluding its neighbour.  A queue
-    # of current leaves keeps this linear instead of rescanning.
     deg = [adj[i].bit_count() for i in range(n)]
     queue = [i for i in range(n) if deg[i] <= 1]
     mask = full
@@ -169,8 +371,6 @@ def cover_size(n, adj):
         nb = adj[v] & mask
         mask &= ~bit
         if nb:
-            # Exclude the leaf's only neighbour; its other neighbours
-            # each lose one degree and may become leaves themselves.
             mask &= ~nb
             rest = adj[nb.bit_length() - 1] & mask
             while rest:
@@ -182,9 +382,7 @@ def cover_size(n, adj):
                     queue.append(w)
     if not mask:
         return n - alpha
-    comp = [full & ~adj[i] & ~(1 << i) for i in range(n)]
-
-    # Solve each remaining connected component separately.
+    comp = None
     rest = mask
     while rest:
         lsb = rest & -rest
@@ -210,7 +408,7 @@ def cover_size(n, adj):
         if len(verts) == 1:
             alpha += 1
         else:
-            alpha += component_alpha(adj, comp, cm, verts, n)
+            alpha += component_alpha(adj, comp, cm, verts, n, deg)
     return n - alpha
 
 
